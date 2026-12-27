@@ -4,7 +4,7 @@
 
 Save a message, pick a channel, choose how often. Auto Messenger sends it from your account while Discord is open, or fills in the message box so you can press Send yourself.
 
-[Install](#install) · [Use](#use) · [FAQ](#faq) · [Report a problem](https://github.com/kkaixzz/distra-auto-messenger/issues)
+[Install](#install) · [Use](#use) · [FAQ](#faq) · [License](#license) · [Report a problem](https://github.com/kkaixzz/distra-auto-messenger/issues)
 
 > [!WARNING]
 > **Your account is at risk.** Discord does not allow automated messages from personal accounts, or client mods, and can suspend or ban accounts for either. Short intervals and repeated text make that more likely. Only post where the server allows it, and never use this for spam. You use it at your own risk.
@@ -82,5 +82,9 @@ Tap **Test send now** or **Test fill now**, then **Copy test report**, and paste
 
 - [Changelog](CHANGELOG.md)
 - [Technical notes](TECHNICAL.md): the Distra and Discord functions this plugin uses
+
+## License
+
+Copyright (c) 2026 wan2cry. All rights reserved. You may install and use the plugin for yourself. Copying, changing or sharing it needs written permission first: send a direct message to [u/wan2cry](https://www.reddit.com/user/wan2cry) on Reddit. See [LICENSE](LICENSE) for the full terms.
 
 This is an unofficial project. It is not affiliated with Discord or Distra.
