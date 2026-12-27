@@ -15,7 +15,7 @@
     // Distra reads these three fields from the text of this file. Keep them first.
     var META = {
         name: "Auto Messenger",
-        version: "1.0.0",
+        version: "1.1.0",
         description: "Scheduled reminders that open a channel and fill in a saved message. You press Send yourself."
     };
 
@@ -27,6 +27,8 @@
     var FREE_LENGTH = 2000;
     var LATE_AFTER = 30 * 1000;
     var MAX_ROWS = 100;
+    var FILL_TRIES = 3;
+    var CHANNEL_MESSAGE = 0; // DraftType.ChannelMessage in Discord's DraftStore
 
     var STORE_FILE = META.name;
     var STORE_KEY = "state";
@@ -77,6 +79,14 @@
     }
     function alertBox(title, message, buttons) {
         RN().Alert.alert(title, message, buttons || [{ text: "OK" }]);
+    }
+    function copy(text) {
+        try {
+            common().clipboard.setString(text);
+            toast("Copied", "CopyIcon");
+        } catch (e) {
+            toast("Could not copy", "WarningIcon");
+        }
     }
 
     // ------------------------------------------------------------------
@@ -149,8 +159,8 @@
 
     function save() {
         try {
-            var copy = JSON.parse(JSON.stringify(state));
-            globalThis.enmity.settings.set(STORE_FILE, STORE_KEY, copy);
+            var copyOfState = JSON.parse(JSON.stringify(state));
+            globalThis.enmity.settings.set(STORE_FILE, STORE_KEY, copyOfState);
             storageError = null;
         } catch (e) {
             storageError = "Settings could not be saved. Changes may be lost when Discord closes.";
@@ -207,6 +217,43 @@
 
     function selectedMessage() {
         return state.messages.filter(function (m) { return m.id === state.selectedId; })[0] || null;
+    }
+
+    // ------------------------------------------------------------------
+    // Test report: the steps of the last fill, kept in memory only. It never
+    // holds message text, server or channel names, ids or account data.
+
+    var report = [];
+    var reportStart = 0;
+
+    function startReport() {
+        report = [];
+        reportStart = Date.now();
+    }
+
+    function note(step, result) {
+        if (report.length < 40) report.push("+" + ((Date.now() - reportStart) / 1000).toFixed(1) + "s " + step + ": " + result);
+    }
+
+    /** An error in a few words, with ids and the saved message taken out. */
+    function reason(error, text) {
+        var words = String((error && error.message) || error);
+        if (text) words = words.split(text).join("(message)");
+        return words.replace(/\d{6,}/g, "(id)").slice(0, 120);
+    }
+
+    function reportText() {
+        var lines = [META.name + " " + META.version + " test report"];
+        try {
+            var discord = api().loader.discord;
+            lines.push("Distra " + api().version + ", Discord " + discord.version + " (" + discord.build + ")");
+        } catch (e) {
+            lines.push("Distra and Discord version: unknown");
+        }
+        try {
+            lines.push("System: " + RN().Platform.OS + " " + RN().Platform.Version);
+        } catch (e) { /* not important */ }
+        return lines.concat(report.length ? report : ["No test since Discord was opened"]).join("\n");
     }
 
     // ------------------------------------------------------------------
@@ -270,6 +317,12 @@
 
     // ------------------------------------------------------------------
     // Opening the channel and filling the message box
+    //
+    // 1. If the box is not on screen yet and its draft is empty, the message is
+    //    saved as the channel's draft. Discord puts the draft in the box itself.
+    // 2. Once the box exists and is still empty, its own setText is used, with
+    //    a few tries, and getText tells if it worked.
+    // 3. Only when that fails, you are offered a copy to paste.
 
     var alive = false;
     var run = 0; // Changes on every start and stop, so old callbacks do nothing.
@@ -299,93 +352,201 @@
         })();
     }
 
-    /** Text already in the message box. null means it cannot be read. */
+    function isOpen(channelId) {
+        var selected = store("SelectedChannelStore");
+        return !!selected && selected.getChannelId() === channelId;
+    }
+
+    /** Discord's saved draft for a channel. null means it cannot be read. */
     function currentDraft(channelId) {
         try {
-            var draft = store("DraftStore").getDraft(channelId, 0);
+            var draft = store("DraftStore").getDraft(channelId, CHANNEL_MESSAGE);
             return typeof draft === "string" ? draft : "";
         } catch (e) {
             return null;
         }
     }
 
-    function isOpen(channelId) {
-        var selected = store("SelectedChannelStore");
-        return !!selected && selected.getChannelId() === channelId;
+    function saveDraft(channelId, text) {
+        var drafts = byProps("saveDraft", "changeDraft");
+        if (!drafts) throw new Error("Draft module not found");
+        drafts.saveDraft(channelId, text, CHANNEL_MESSAGE);
+    }
+
+    /** The message box of a channel that is on screen, or null. */
+    function findBox(boxes, channelId) {
+        var box = null;
+        try {
+            if (typeof boxes.getBestActiveInputForChannelId === "function") box = boxes.getBestActiveInputForChannelId(channelId);
+        } catch (e) { /* the plain lookup below may still work */ }
+        return box || boxes.getChatInputRef(channelId, 0) || null;
+    }
+
+    /** Text in the message box. null means it cannot be read. */
+    function read(box) {
+        try {
+            var text = box.getText();
+            return typeof text === "string" ? text : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    /** True when the box holds the message, alone or as the last lines. */
+    function holds(boxText, text) {
+        var all = String(boxText || "").replace(/\r\n?/g, "\n").trim();
+        var wanted = text.replace(/\r\n?/g, "\n").trim();
+        return all === wanted || all.slice(-(wanted.length + 1)) === "\n" + wanted;
+    }
+
+    function isEditing(channelId) {
+        try {
+            return store("EditMessageStore").getEditingMessage(channelId) != null;
+        } catch (e) {
+            return false;
+        }
     }
 
     function offerCopy(title, text) {
-        alertBox(title, "You can copy the message and paste it yourself.", [
+        note("Result", "not filled (" + title + ")");
+        alertBox(title, "You can copy the message and paste it yourself. The test report helps to find out why.", [
             { text: "Close", style: "cancel" },
-            {
-                text: "Copy message",
-                onPress: function () {
-                    try {
-                        common().clipboard.setString(text);
-                        toast("Copied", "CopyIcon");
-                    } catch (e) {
-                        toast("Could not copy the message", "WarningIcon");
-                    }
-                }
-            }
+            { text: "Copy message", onPress: function () { copy(text); } },
+            { text: "Copy test report", onPress: function () { copy(reportText()); } }
         ]);
     }
 
-    function insert(channelId, text) {
-        if (!isOpen(channelId)) return offerCopy("The channel is not open anymore", text);
+    function filled(testing, result) {
+        note("Result", result);
+        if (!testing) return toast("Message ready. Press Send when you want.", "ChatIcon");
+        alertBox("Test passed", "Your message is in the message box. Nothing was sent. If you still see settings, close them to see the channel.", [
+            { text: "OK", style: "cancel" },
+            { text: "Copy test report", onPress: function () { copy(reportText()); } }
+        ]);
+    }
+
+    /** Puts the message in a box that is empty. Checks again right before writing. */
+    function writeEmpty(boxes, channelId, text, testing, attempt) {
+        var box = isOpen(channelId) ? findBox(boxes, channelId) : null;
+        if (!box) return offerCopy("The channel is not open anymore", text);
+        var before = read(box);
+        if (before === null || before.trim()) return write(boxes, channelId, text, testing);
         try {
-            var input = byProps("selectGIF");
-            if (!input || typeof input.insertText !== "function") throw new Error("Message box module not found");
-            input.insertText(channelId, text);
+            if (typeof box.setText === "function") {
+                note("Try " + attempt, "setText");
+                box.setText(text);
+            } else {
+                note("Try " + attempt, "insertText");
+                box.insertText(text, 0, false, undefined, 0);
+            }
         } catch (e) {
+            note("Try " + attempt, "failed, " + reason(e, text));
             log("Could not fill the message box", e);
-            return offerCopy("Could not fill the message box", text);
         }
-        if (currentDraft(channelId) === null) return toast("Check the message, then press Send", "ChatIcon");
         until(function () {
-            return (currentDraft(channelId) || "").indexOf(text.trim()) !== -1;
-        }, 250, 4000, function (ok) {
-            if (ok) toast("Message ready. Press Send when you want.", "ChatIcon");
-            else offerCopy("The message box may still be empty", text);
+            var now = read(findBox(boxes, channelId) || box);
+            return now !== null && now.trim();
+        }, 150, 1500, function (ok) {
+            if (ok) return filled(testing, "filled");
+            if (attempt < FILL_TRIES) return writeEmpty(boxes, channelId, text, testing, attempt + 1);
+            offerCopy("Could not fill the message box", text);
         });
     }
 
-    function fill(channelId, text) {
-        var draft = currentDraft(channelId);
-        if (draft && draft.indexOf(text.trim()) !== -1) return toast("Your message is already in the box", "ChatIcon");
-        if (draft === null || draft.trim()) {
-            return alertBox(
-                draft === null ? "Fill in your message?" : "You already have text here",
-                draft === null
-                    ? "Auto Messenger cannot check if the message box is empty."
-                    : "Your own text stays. Do you want to add the saved message to it?",
-                [
-                    { text: "Leave it", style: "cancel" },
-                    { text: "Add message", onPress: function () { if (alive) insert(channelId, text); } }
-                ]
-            );
+    /** Adds the message after the user's own text, after they agreed. One try, so it is never added twice. */
+    function addAfter(boxes, channelId, text, testing) {
+        var box = isOpen(channelId) ? findBox(boxes, channelId) : null;
+        var before = box ? read(box) : null;
+        if (before === null) return offerCopy("The channel is not open anymore", text);
+        try {
+            note("Add after own text", "insertText");
+            box.insertText((before && !/\n$/.test(before) ? "\n" : "") + text, before.length, false, undefined, before.length);
+        } catch (e) {
+            note("Add after own text", "failed, " + reason(e, text));
+            return offerCopy("Could not fill the message box", text);
         }
-        insert(channelId, text);
+        until(function () { return holds(read(findBox(boxes, channelId) || box), text); }, 150, 3000, function (ok) {
+            if (ok) return filled(testing, "added after own text");
+            offerCopy("The message may not have been added", text);
+        });
     }
 
-    function openAndFill() {
+    function write(boxes, channelId, text, testing) {
+        var box = isOpen(channelId) ? findBox(boxes, channelId) : null;
+        if (!box) return offerCopy("The channel is not open anymore", text);
+        if (isEditing(channelId)) {
+            note("Message box", "a message is being edited");
+            return offerCopy("You are editing a message there", text);
+        }
+        var existing = read(box);
+        if (existing === null) {
+            note("Message box", "cannot be read, so it was not touched");
+            return offerCopy("Could not check the message box", text);
+        }
+        if (holds(existing, text)) return filled(testing, "message is in the box");
+        if (!existing.trim()) {
+            note("Message box", "empty");
+            return writeEmpty(boxes, channelId, text, testing, 1);
+        }
+        note("Message box", "has other text, asking first");
+        alertBox("You already have text here", "Your own text stays. Do you want to add the saved message to it?", [
+            { text: "Leave it", style: "cancel", onPress: function () { note("Result", "left as it was"); } },
+            { text: "Add message", onPress: function () { if (alive) addAfter(boxes, channelId, text, testing); } }
+        ]);
+    }
+
+    function openAndFill(testing) {
         var problem = findProblem();
         if (problem) return fail(problem);
         var text = selectedMessage().text;
         var channelId = state.channelId;
         var path = "/channels/" + state.guildId + "/" + channelId;
+        var drafted = false;
+        startReport();
+
+        var boxes = byProps("getChatInputRef");
+        note("Message box module", boxes ? "found" : "not found");
+
+        // The draft is used only when no box is showing it and it is empty.
+        try {
+            if (!(boxes && findBox(boxes, channelId)) && currentDraft(channelId) === "") {
+                saveDraft(channelId, text);
+                drafted = currentDraft(channelId) === text;
+                note("Draft", drafted ? "saved" : "not kept");
+            } else {
+                note("Draft", "skipped");
+            }
+        } catch (e) {
+            note("Draft", "failed, " + reason(e, text));
+        }
+
+        /** Takes back our own draft when the channel did not open. */
+        function giveUp(title) {
+            try {
+                if (drafted && currentDraft(channelId) === text) saveDraft(channelId, "");
+            } catch (e) { /* the draft simply stays */ }
+            offerCopy(title, text);
+        }
+
         try {
             var router = byProps("transitionToGuild", "transitionTo");
             if (!router) throw new Error("Navigation module not found");
             router.transitionTo(path);
         } catch (e) {
+            note("Open channel", "failed, " + reason(e, text));
             log("Could not open the channel", e);
-            return offerCopy("Could not open the channel", text);
+            return giveUp("Could not open the channel");
         }
-        until(function () { return isOpen(channelId); }, 250, 8000, function (ok) {
-            if (!ok) return offerCopy("The channel did not open", text);
-            // Gives Discord a moment to show the message box.
-            wait(800, function () { fill(channelId, text); });
+        until(function () { return isOpen(channelId); }, 250, 8000, function (open) {
+            note("Channel open", open ? "yes" : "no");
+            if (!open) return giveUp("The channel did not open");
+            if (!boxes) return offerCopy("Could not find the message box", text);
+            until(function () { return findBox(boxes, channelId); }, 250, 10000, function (shown) {
+                note("Message box on screen", shown ? "yes" : "no");
+                if (!shown) return offerCopy("The message box did not appear", text);
+                // Discord loads the draft into a new box first. Writing earlier would be wiped.
+                wait(500, function () { write(boxes, channelId, text, testing); });
+            });
         });
     }
 
@@ -449,7 +610,7 @@
         var place = "#" + (state.channelName || "channel");
         if (state.autoOpen && !late && !editing) {
             toast("Reminder: opening " + place, "ClockIcon");
-            return openAndFill();
+            return openAndFill(false);
         }
         asking = true;
         alertBox(late ? "Missed reminder" : "Reminder", "Your message for " + place + " is ready:\n\n" + preview(selectedMessage().text, 120), [
@@ -458,7 +619,7 @@
                 text: "Open channel",
                 onPress: function () {
                     asking = false;
-                    if (alive) openAndFill();
+                    if (alive) openAndFill(false);
                 }
             }
         ]);
@@ -788,15 +949,18 @@
                     subLabel: "Off: asks you first. Missed reminders always ask first.",
                     value: state.autoOpen,
                     onValueChange: function (on) { update({ autoOpen: on }); }
-                }),
-                row(ui, "try", "Try it now", "Opens the channel and fills in the message", "ChatIcon", function () {
-                    var problem = findProblem();
-                    if (problem) return alertBox("Not ready yet", problem);
-                    openAndFill();
                 })
             ),
+            h(ui.Group, { key: "test", title: "Test" },
+                row(ui, "try", "Test fill now", "Opens the channel and fills in the message. Nothing is sent.", "ChatIcon", function () {
+                    var problem = findProblem();
+                    if (problem) return alertBox("Not ready yet", problem);
+                    openAndFill(true);
+                }),
+                row(ui, "report", "Copy test report", "Steps of the last fill. No messages, names or account data.", "CopyIcon", function () { copy(reportText()); })
+            ),
             h(ui.Text, { key: "note", variant: "text-sm/medium", color: "text-muted" },
-                "Reminders show only while Discord is open. If one is missed, you see it when you come back.")
+                "Version " + META.version + ". Reminders show only while Discord is open. If one is missed, you see it when you come back.")
         );
     }
 
