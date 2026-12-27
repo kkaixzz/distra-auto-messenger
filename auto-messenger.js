@@ -1,8 +1,9 @@
 /*
  * Auto Messenger for Distra (Discord on iOS)
  *
- * Reminds you on a schedule, opens the channel you picked and puts your saved
- * message in the message box. You always press Send yourself.
+ * Sends your saved message to the channel you picked, on a schedule, from your
+ * own account. With "Send automatically" off it only opens the channel and puts
+ * the message in the message box, and you press Send yourself.
  *
  * Single file plugin. Distra loads a ".js" URL with its registerPlugin loader
  * (src/plugins/flavors/enmity.ts in Distra-client/Distra-iOS).
@@ -15,8 +16,8 @@
     // Distra reads these three fields from the text of this file. Keep them first.
     var META = {
         name: "Auto Messenger",
-        version: "1.1.0",
-        description: "Scheduled reminders that open a channel and fill in a saved message. You press Send yourself."
+        version: "1.2.0",
+        description: "Sends a saved message to a channel on a schedule, or fills it in for you to send."
     };
 
     var MINUTE = 60 * 1000;
@@ -26,6 +27,7 @@
     var MAX_LENGTH = 4000;
     var FREE_LENGTH = 2000;
     var LATE_AFTER = 30 * 1000;
+    var SEND_LIMIT = 30 * 1000;
     var MAX_ROWS = 100;
     var FILL_TRIES = 3;
     var CHANNEL_MESSAGE = 0; // DraftType.ChannelMessage in Discord's DraftStore
@@ -96,6 +98,7 @@
         return {
             enabled: true,
             running: false,
+            autoSend: true,
             autoOpen: true,
             messages: [],
             selectedId: null,
@@ -123,6 +126,7 @@
         var s = defaults();
         if (!raw || typeof raw !== "object") return s;
         if (typeof raw.enabled === "boolean") s.enabled = raw.enabled;
+        if (typeof raw.autoSend === "boolean") s.autoSend = raw.autoSend;
         if (typeof raw.autoOpen === "boolean") s.autoOpen = raw.autoOpen;
         if (Array.isArray(raw.messages)) {
             s.messages = raw.messages.filter(function (m) {
@@ -220,8 +224,8 @@
     }
 
     // ------------------------------------------------------------------
-    // Test report: the steps of the last fill, kept in memory only. It never
-    // holds message text, server or channel names, ids or account data.
+    // Test report: the steps of the last fill or send, kept in memory only. It
+    // never holds message text, server or channel names, ids or account data.
 
     var report = [];
     var reportStart = 0;
@@ -551,7 +555,83 @@
     }
 
     // ------------------------------------------------------------------
-    // Scheduler: one timer, for the next reminder only
+    // Sending
+    //
+    // Uses Discord's own sendMessage. The message box is not used, so the channel
+    // does not have to be open and text you are typing is not touched. Each send
+    // is tried once: a second try could post the message twice.
+
+    var sending = null; // The send that is waiting for Discord's answer.
+
+    /** Why Discord refused a message, in a few words. */
+    function refusal(error, text) {
+        var body = error && error.body;
+        var words = reason((body && body.message) || error, text);
+        if (words === "[object Object]") words = "Discord did not accept it";
+        return error && error.status ? words + " (" + error.status + ")" : words;
+    }
+
+    function sendNow(testing) {
+        if (sending) return testing ? toast("Still sending the last message", "ClockIcon") : undefined;
+        var problem = findProblem();
+        if (problem) return testing ? alertBox("Not ready yet", problem) : fail(problem);
+        var text = selectedMessage().text;
+        var place = "#" + (state.channelName || "channel");
+        var ticket = {};
+        sending = ticket;
+        startReport();
+
+        /** True once, for the first answer to this send. */
+        function finish() {
+            if (sending !== ticket) return false;
+            sending = null;
+            return true;
+        }
+
+        function failed(error) {
+            if (!finish()) return;
+            var why = refusal(error, text);
+            note("Result", "not sent, " + why);
+            log("Could not send the message", error);
+            if (!testing) return fail("The message was not sent: " + why + ".");
+            alertBox("Not sent", why, [
+                { text: "Close", style: "cancel" },
+                { text: "Copy test report", onPress: function () { copy(reportText()); } }
+            ]);
+        }
+
+        function answered(response) {
+            if (response && response.ok === false) return failed(response);
+            if (!finish()) return;
+            var confirmed = !!(response && response.body && response.body.id);
+            note("Result", confirmed ? "sent" : "handed to Discord, no confirmation");
+            toast(confirmed ? "Sent to " + place : "Handed to Discord. Check " + place, "ChatIcon");
+        }
+
+        try {
+            var actions = byProps("sendMessage", "receiveMessage");
+            note("Send module", actions ? "found" : "not found");
+            if (!actions) throw new Error("Discord's send function was not found");
+            var result = actions.sendMessage(state.channelId, {
+                content: text,
+                tts: false,
+                invalidEmojis: [],
+                validNonShortcutEmojis: []
+            }, true, {});
+            note("Send", "called");
+            Promise.resolve(result).then(answered, failed);
+        } catch (e) {
+            return failed(e);
+        }
+        wait(SEND_LIMIT, function () {
+            if (!finish()) return;
+            note("Result", "no answer from Discord");
+            toast("No answer from Discord yet. Check " + place, "WarningIcon");
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Scheduler: one timer, for the next send or reminder only
 
     var timer = null;
     var ready = false;
@@ -591,9 +671,10 @@
         var now = Date.now();
         if (!isTime(state.nextAt) || state.nextAt > now) return arm();
         var late = now - state.nextAt > LATE_AFTER;
-        // One reminder, however many were missed, then a full interval from now.
+        // One send or reminder, however many were missed, then a full interval from now.
         update({ nextAt: now + state.minutes * MINUTE, lastAt: now });
         arm();
+        if (state.autoSend) return sendNow(false);
         remind(late);
     }
 
@@ -631,7 +712,7 @@
         if (problem) return alertBox("Cannot start yet", problem);
         update({ running: true, nextAt: Date.now() + state.minutes * MINUTE, lastError: null });
         arm();
-        toast("Started. Next reminder at " + clock(state.nextAt), "ClockIcon");
+        toast((state.autoSend ? "Started. First message at " : "Started. Next reminder at ") + clock(state.nextAt), "ClockIcon");
     }
 
     function stopSchedule() {
@@ -672,6 +753,7 @@
         ready = false;
         asking = false;
         editing = false;
+        sending = null;
         load();
         common().FluxDispatcher.subscribe("CONNECTION_OPEN", onConnected);
         appStateSubscription = RN().AppState.addEventListener("change", onAppState);
@@ -687,6 +769,7 @@
     function onStop() {
         alive = false;
         ready = false;
+        sending = null;
         run += 1;
         clearTimer();
         waits.forEach(function (id) { clearTimeout(id); });
@@ -793,8 +876,8 @@
         var label = !state.enabled ? "Off" : counting ? "Running" : "Stopped";
         var ui = props.ui;
         return h(ui.Group, { title: "Status" },
-            row(ui, "status", label, counting ? "Every " + intervalLabel(state.minutes) : state.lastError || "No reminder is planned", state.lastError && !counting ? "WarningIcon" : "CircleInformationIcon"),
-            row(ui, "next", "Next reminder", counting && state.nextAt ? "In " + countdown(state.nextAt - Date.now()) + ", at " + clock(state.nextAt) : "None", "ClockIcon"),
+            row(ui, "status", label, counting ? "Every " + intervalLabel(state.minutes) : state.lastError || "Nothing is planned", state.lastError && !counting ? "WarningIcon" : "CircleInformationIcon"),
+            row(ui, "next", state.autoSend ? "Next message" : "Next reminder", counting && state.nextAt ? "In " + countdown(state.nextAt - Date.now()) + ", at " + clock(state.nextAt) : "None", "ClockIcon"),
             storageError ? row(ui, "storage", "Storage problem", storageError, "WarningIcon") : null
         );
     }
@@ -885,7 +968,7 @@
     }
 
     function askCustom() {
-        RN().Alert.prompt("Custom interval", "Minutes between reminders (" + MIN_CUSTOM + " to " + MAX_CUSTOM + ")", [
+        RN().Alert.prompt("Custom interval", "Minutes between messages (" + MIN_CUSTOM + " to " + MAX_CUSTOM + ")", [
             { text: "Cancel", style: "cancel" },
             {
                 text: "Save",
@@ -908,7 +991,7 @@
                 h(ui.Switch, {
                     key: "enabled",
                     label: "Auto Messenger",
-                    subLabel: "Fills in your message. You press Send yourself.",
+                    subLabel: state.autoSend ? "Sends your message on a schedule." : "Fills in your message. You press Send yourself.",
                     icon: rowIcon(ui, "ClockIcon"),
                     value: state.enabled,
                     onValueChange: function (on) {
@@ -944,6 +1027,13 @@
             ),
             h(ui.Group, { key: "options", title: "When it is time" },
                 h(ui.Switch, {
+                    key: "send",
+                    label: "Send automatically",
+                    subLabel: "On: sends from your account. Off: only fills in the message.",
+                    value: state.autoSend,
+                    onValueChange: function (on) { update({ autoSend: on }); }
+                }),
+                state.autoSend ? null : h(ui.Switch, {
                     key: "auto",
                     label: "Open the channel automatically",
                     subLabel: "Off: asks you first. Missed reminders always ask first.",
@@ -952,15 +1042,16 @@
                 })
             ),
             h(ui.Group, { key: "test", title: "Test" },
+                row(ui, "trysend", "Test send now", "Really sends the message once to the channel.", "ChatIcon", function () { sendNow(true); }),
                 row(ui, "try", "Test fill now", "Opens the channel and fills in the message. Nothing is sent.", "ChatIcon", function () {
                     var problem = findProblem();
                     if (problem) return alertBox("Not ready yet", problem);
                     openAndFill(true);
                 }),
-                row(ui, "report", "Copy test report", "Steps of the last fill. No messages, names or account data.", "CopyIcon", function () { copy(reportText()); })
+                row(ui, "report", "Copy test report", "Steps of the last send or fill. No messages, names or account data.", "CopyIcon", function () { copy(reportText()); })
             ),
             h(ui.Text, { key: "note", variant: "text-sm/medium", color: "text-muted" },
-                "Version " + META.version + ". Reminders show only while Discord is open. If one is missed, you see it when you come back.")
+                "Version " + META.version + ". Works only while Discord is open. If messages are missed, one is sent when you come back.")
         );
     }
 

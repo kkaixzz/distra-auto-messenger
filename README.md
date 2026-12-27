@@ -2,7 +2,9 @@
 
 A plugin for [Distra](https://github.com/Distra-client/Distra-iOS), the Discord mod for iOS.
 
-It reminds you on a schedule, opens the channel you picked and puts your saved message in the message box. **You always press Send yourself.** The plugin has no code that sends messages, reads your login or talks to Discord's servers.
+It sends your saved message to the channel you picked, on a schedule, from your own account. Turn off **Send automatically** and it only opens the channel and fills in the message, so you press Send yourself. The plugin does not read your login: it calls Discord's own send function inside the app.
+
+> **Risk:** Discord does not allow automated messages from personal accounts and can suspend or ban accounts for it. Short intervals and repeated text make that more likely. Only post where the server allows it.
 
 ## Install on iPhone
 
@@ -23,37 +25,47 @@ Distra lists the plugin as type "Enmity". That is normal: it is the loader Distr
 
 1. In Discord, open Settings, then Distra's Plugins page, then **Auto Messenger**.
 2. Tap **Check for update**. Distra downloads the new file and restarts the plugin.
-3. Check that **Version** shows 1.1.0. If it does not, wait five minutes and try again.
+3. Check that **Version** shows 1.2.0. If it does not, wait five minutes and try again.
 
 Do not uninstall: that deletes your saved messages. Updating keeps them.
+
+**Send automatically** is on after updating to 1.2.0. A schedule that was already running keeps running and will send.
 
 ## Use
 
 1. Tap **Add message**, write your message and tap **Save**. You can save several. Tap one to edit it, delete it or choose it with **Use this message**.
 2. Tap **Server**, choose a server, then choose a channel.
 3. Under **Repeat every**, choose 5, 10, 15 or 30 minutes, 1 hour, or **Custom** (1 minute to 7 days).
-4. Tap **Test fill now** to check that the channel opens and the message is filled in. Nothing is sent.
-5. Tap **Start**. **Status** shows the countdown to the next reminder. **Stop** ends it.
+4. Tap **Test send now**. This really sends the message once.
+5. Tap **Start**. The first message goes out after one full interval. **Status** shows the countdown. **Stop** ends it.
 
-When it is time you see a short notice, the channel opens and your message is filled in. Read it and press Send. To be asked first, turn off **Open the channel automatically**.
+With **Send automatically** off, use **Test fill now** instead. When it is time the channel opens and your message is filled in. To be asked first, turn off **Open the channel automatically**.
 
-## If the message is not filled in
+## If it does not work
 
-Tap **Test fill now**, then **Copy test report**, and share the report. It lists the plugin, Distra, Discord and iOS versions and which steps worked. It never contains your messages, server or channel names, ids or account data.
+Tap **Test send now** or **Test fill now**, then **Copy test report**, and share the report. It lists the plugin, Distra, Discord and iOS versions and which steps worked. It never contains your messages, server or channel names, ids or account data.
 
 ## Good to know
 
-- **Reminders show only while Discord is open.** iOS pauses the app in the background, and Distra has no way for plugins to schedule real iPhone notifications. If you miss reminders, you see one "Missed reminder" when you come back, not a pile of them. For an alert while Discord is closed, use the iPhone's Reminders or Clock app next to this plugin.
-- **Your own text is safe.** If the message box already has text, the plugin asks before it adds anything, and it never deletes your text. If it cannot read the box, it does not touch it.
-- The message can be saved as the channel's draft just before the channel opens, only when that draft is empty.
+- **It works only while Discord is open.** iOS pauses the app in the background. If you miss several times, one message is sent when you come back, not a pile of them.
+- Sending does not open the channel or touch text you are typing.
+- Each send is tried once, so a message is not posted twice. If Discord refuses it, the schedule stops and tells you why.
+- Text is sent exactly as saved. Names like `@someone` and custom emoji like `:name:` are not turned into real mentions or emoji.
+- When filling in: if the message box already has text, the plugin asks before it adds anything, and it never deletes your text. If it cannot read the box, it does not touch it.
+- When filling in: the message can be saved as the channel's draft just before the channel opens, only when that draft is empty.
 - If the channel is deleted or you lose permission to write there, the schedule stops and tells you why.
 - After a restart, the schedule continues from the saved time.
-- Discord updates can change the parts of the app this plugin uses. If filling in fails, the plugin offers to copy the message so you can paste it.
+- Discord updates can change the parts of the app this plugin uses.
 - Distra ignores errors when it writes settings to the phone, so the plugin cannot always tell you that saving failed.
 - The page is black in Discord's dark themes. The rows keep the colors of your Discord theme.
-- Discord does not allow client mods, and repeated messages can break a server's rules. Use it with care.
+- Discord does not allow client mods.
 
 ## Changes
+
+**1.2.0**
+
+- New: **Send automatically**, on by default. Sends the message from your account when it is time.
+- New: **Test send now**.
 
 **1.1.0**
 
@@ -67,7 +79,7 @@ Tap **Test fill now**, then **Copy test report**, and share the report. It lists
 
 ## Testing
 
-The code was checked with stand-ins for Distra and Discord. The stand-in message box follows Discord 354.1's own code: slow loading, drafts, your own text, failed tries, scheduling, restarts, missed reminders and cleanup. Version 1.1.0 has **not** been tested on an iPhone by its author.
+Version 1.1.0 was checked with stand-ins for Distra and Discord. The sending code in 1.2.0 was written against Discord 354.1's own code and has **not** been run yet, on an iPhone or with stand-ins.
 
 ## Where each API comes from
 
@@ -89,10 +101,11 @@ Distra was read at commit [`3fa2427`](https://github.com/Distra-client/Distra-iO
 | Permission check | `PermissionStore.can` with `constants.Permissions` | `builtin-plugins/sources/fres621__vendetta-plugins/plugins/ReactionBar/src/patches/ChatInputContextBar.tsx` |
 | Knowing when Discord is connected | `FluxDispatcher` event `CONNECTION_OPEN` | `builtin-plugins/patches/shipwr3ckd__revengeplugin.patch` |
 
-The message box is Discord's own code, not Distra's. It was read in a public copy of the Discord 354.1 app code, [Wumpus-Central/discord-mobile-datamining](https://github.com/Wumpus-Central/discord-mobile-datamining/tree/b8ed561e40dc063effb02bd51f40210ee2f7c159), and the message box functions were also found in version 361.7.
+Sending and the message box are Discord's own code, not Distra's. They were read in a public copy of the Discord 354.1 app code, [Wumpus-Central/discord-mobile-datamining](https://github.com/Wumpus-Central/discord-mobile-datamining/tree/b8ed561e40dc063effb02bd51f40210ee2f7c159), and the message box functions were also found in version 361.7.
 
 | Used for | API | Source in that copy |
 | --- | --- | --- |
+| Sending the message | `sendMessage(channelId, message, waitForChannel, options)` | `discord_app/actions/MessageActionCreators.tsx` |
 | Finding the message box | `getBestActiveInputForChannelId(channelId)`, `getChatInputRef(channelId, 0)` | `discord_app/utils/native/ChatInputUtils.tsx` |
 | Reading and filling it | `getText()`, `setText(text)`, `insertText(text, start, space, nodes, end)` | `discord_app/modules/chat_input/native/useChatInputRefs.tsx` |
 | Draft before the channel opens | `saveDraft(channelId, text, 0)` | `discord_app/actions/DraftActionCreators.tsx` |
